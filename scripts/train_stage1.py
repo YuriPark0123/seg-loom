@@ -34,7 +34,7 @@ import torchvision
 from torch.utils.data import ConcatDataset, DataLoader
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from shadow.learn.data import CAMS, EpisodeChunkSampler, MixedChunkSampler, SegLoomFrames, collate  # noqa: E402
+from shadow.learn.data import CAMS, EpisodeChunkSampler, GpuBank, MixedChunkSampler, SegLoomFrames, collate, collate_dedup, hypothesis_gpu  # noqa: E402
 from shadow.learn.camera import project  # noqa: E402
 from shadow.learn.geometry import inv_T, rot_angle, transform  # noqa: E402
 from shadow.learn.register import solve_pose  # noqa: E402
@@ -116,7 +116,8 @@ def prepare(b, dev):
     hd = torch.where(hyp_dep > 0, 1.0 / hyp_dep.clamp_min(0.05), torch.zeros_like(hyp_dep)) * 0.2
     rgb = f("rgb").float() / 255.0
     rgb = (rgb - torch.tensor([0.485, 0.456, 0.406], device=dev)[:, None, None]) / torch.tensor([0.229, 0.224, 0.225], device=dev)[:, None, None]
-    x = torch.cat([rgb, hm[:, None], hl[:, None], hd[:, None], f("ray").float()], 1)
+    ray = b["ray"].to(dev)[b["ray_idx"].to(dev)].flatten(0, 1) if "ray_idx" in b else f("ray")   # collate_dedup
+    x = torch.cat([rgb, hm[:, None], hl[:, None], hd[:, None], ray.float()], 1)
     nbv = nb.long()[:, None, None]
     am, vs = f("am_r").long(), f("vis").long()
     tgt = dict(am=((am >= 1) & (am <= nbv)).float(), vis=((vs >= 1) & (vs <= nbv)).float(), valid=f("valid").float(),
@@ -243,6 +244,9 @@ def save_ckpt(path, net, opt, step, sched, a, data):
 
 
 def main():
+    # workers -> main: shared-memory files instead of one socket round trip per tensor (file_descriptor),
+    # which left the single pin-memory thread the bottleneck (GPU idle, workers idle in poll)
+    torch.multiprocessing.set_sharing_strategy("file_system")
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", default=["data/eval"], help="training split roots (simple scenes)")
     ap.add_argument("--clutter-data", nargs="*", default=[], help="cluttered-scene roots, mixed in at --clutter-frac")
@@ -260,6 +264,7 @@ def main():
     ap.add_argument("--scale", type=float, default=0.5)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--lr-min", type=float, default=1e-5)
+    ap.add_argument("--lr-restart", type=float, default=0.0, help="resume at the lr floor (plan used up): restart the cosine at this lr")
     ap.add_argument("--rot-deg", type=float, default=3.0)
     ap.add_argument("--trans-m", type=float, default=0.03)
     ap.add_argument("--spacing", type=float, default=0.003, help="approx-URDF point spacing for the hypothesis render")
@@ -270,6 +275,7 @@ def main():
                          "(true FK) - needs a camera + joint-offset solve (register.solve_pose_dq)")
     ap.add_argument("--lens-noise", type=float, default=0.0,
                     help="1 = ChArUco-calibration-like lens error in ray map / hypothesis / solve (data.noisy_model)")
+    ap.add_argument("--gpu-hyp", action="store_true", help="training batches: hypothesis splat + matches on the GPU")
     ap.add_argument("--hyp-true", action="store_true", help="hypothesis from the TRUE urdf + q_true (oracle check)")
     ap.add_argument("--seg-w", type=float, default=1.0)
     ap.add_argument("--flow-w", type=float, default=0.1, help="weight of the L1 displacement loss (pixels)")
@@ -305,7 +311,8 @@ def main():
 
     hyp = dict(rot_deg=a.rot_deg, trans_m=a.trans_m, spacing=a.spacing, r_max=a.r_max, use_true=a.hyp_true, corr=a.corr,
                target=a.flow_target, lens_noise=a.lens_noise)
-    hyp_tr = dict(hyp, mag_range=(a.mag_lo, 1.5))
+    hyp_tr = dict(hyp, mag_range=(a.mag_lo, 1.5), gpu="pose" if a.gpu_hyp else False)
+    gbank = GpuBank(a.spacing, a.device) if a.gpu_hyp else None
     srcs = [SegLoomFrames(a.data, robots=train_robots, scale=a.scale, seed=a.seed, hypothesis=hyp_tr)]
     weights = [1.0]
     if a.clutter_data:
@@ -334,6 +341,8 @@ def main():
             cur = lr_at(step, sched)
             sched = dict(sched, s0=max(step, sched["warmup"]), lr0=cur if step >= sched["warmup"] else sched["peak"],
                          total=a.steps)
+        if a.lr_restart and step >= sched["warmup"] and lr_at(step, sched) <= sched["lr_min"] * 1.01:
+            sched = dict(sched, s0=step, lr0=a.lr_restart, total=a.steps)   # schedule ran out: new cosine from here
         print(f"resumed from step {step} ({s.get('time')}), lr {lr_at(step, sched):.2e}, plan total {sched['total']}",
               flush=True)
     elif a.init:
@@ -344,16 +353,21 @@ def main():
                               sched=sched, args=vars(a))) + "\n"); log.flush()
 
     dl_tr = DataLoader(ds_tr, a.batch, sampler=MixedChunkSampler(srcs, weights, 4, a.seed + step), num_workers=a.workers,
-                       collate_fn=collate, drop_last=True, persistent_workers=True, prefetch_factor=4)
+                       collate_fn=collate_dedup, drop_last=True, persistent_workers=True, prefetch_factor=4, pin_memory=True)
     dl_va = DataLoader(ds_va, a.batch, sampler=EpisodeChunkSampler(ds_va, 4, 999), num_workers=max(1, a.workers // 4),
                        collate_fn=collate)
     switch = os.path.join(a.out, "SWITCH")
     t0, tl, n_log, step0 = time.time(), {}, 0, step
+    t_wait, t_mark, n_skip, t_win = 0.0, time.time(), 0, time.time()
     for b in dl_tr:
         if step >= sched["total"]:
             break
+        t_wait += time.time() - t_mark                     # time spent waiting for the data loader
         for g in opt.param_groups:
             g["lr"] = lr_at(step, sched)
+        if "hp_pw" in b or "hp_Tl" in b:                    # --gpu-hyp: splat + matches on the GPU
+            b.update(hypothesis_gpu(b, a.spacing, a.r_max, a.corr, a.flow_target == "surface" and not a.hyp_true, dev,
+                                    bank=gbank))
         x, t = prepare(b, dev)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.startswith("cuda")):
             seg, flow = net(x.contiguous(memory_format=torch.channels_last))
@@ -364,20 +378,30 @@ def main():
         loss = a.seg_w * (l_am + l_vis) + a.flow_w * l_flow
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        ok = torch.isfinite(gn)                            # bad batch: zero its gradients (no host sync)
+        grads = [p.grad for p in net.parameters() if p.grad is not None]
+        torch._foreach_mul_(grads, ok.float())
+        for gr in grads:
+            gr.nan_to_num_(0.0, 0.0, 0.0)
         opt.step()
+        n_skip = n_skip + (~ok).long()
         step += 1
         n_log += 1
         for k, v in (("loss", loss), ("am", l_am), ("vis", l_vis), ("flow_px", l_flow)):
-            tl[k] = tl.get(k, 0) + v.item()
+            tl[k] = tl.get(k, 0) + torch.nan_to_num(v.detach().float(), 0.0)   # summed on the GPU, read every 100
         if step % 100 == 0:
             el = time.time() - t0
             mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev.startswith("cuda") else 0
+            tl = {k: float(v) for k, v in tl.items()}
+            n_skip = int(n_skip)
             print(f"step {step} " + " ".join(f"{k} {v / n_log:.4f}" for k, v in tl.items()) +
-                  f" | lr {lr_at(step, sched):.2e} | {(step - step0) / el:.2f} it/s | mem {mem:.1f}G", flush=True)
+                  f" | lr {lr_at(step, sched):.2e} | {(step - step0) / el:.2f} it/s | mem {mem:.1f}G"
+                  f" | data wait {t_wait / max(time.time() - t_win, 1e-6):.0%} skipped {n_skip}", flush=True)
             log.write(json.dumps(dict(step=step, **{k: v / n_log for k, v in tl.items()}, lr=lr_at(step, sched),
-                                      it_s=(step - step0) / el, mem_gb=mem)) + "\n"); log.flush()
-            tl, n_log = {}, 0
+                                      it_s=(step - step0) / el, mem_gb=mem, data_wait=t_wait / max(time.time() - t_win, 1e-6),
+                                      skipped=n_skip)) + "\n"); log.flush()
+            tl, n_log, t_wait, t_win = {}, 0, 0.0, time.time()
         if step % a.eval_every == 0:
             res = evaluate(net, dl_va, dev, a.eval_batches)
             print(f"step {step} eval", short(res), flush=True)
@@ -389,6 +413,7 @@ def main():
                 log.write(json.dumps(dict(event="switch_exit", step=step, time=time.strftime("%Y-%m-%d %H:%M:%S"))) + "\n")
                 log.flush()
                 sys.exit(3)
+        t_mark = time.time()
     save_ckpt(ck, net, opt, step, sched, a, data)
     print(f"done: step {step} (planned {sched['total']}) in {(time.time() - t0) / 60:.1f} min", flush=True)
 

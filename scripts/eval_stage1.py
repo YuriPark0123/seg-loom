@@ -56,6 +56,8 @@ def main():
         json.dump(rec, open(a.out, "w"), indent=1)
     print(f"step {s['step']} | {len(sub)} frames x 3 cams | {rec['minutes']:.1f} min")
     for g in ("all", "real", "procgen"):
+        if g not in res:
+            continue
         m = res[g]
         print(f"  {g:8s} IoU amodal {m['iou_amodal']:.3f} visible {m['iou_visible']:.3f} | rot {m['rot_deg_before']:.2f} -> "
               f"{m['rot_deg_after']:.2f} deg | trans {m['trans_cm_before']:.2f} -> {m['trans_cm_after']:.2f} cm (median)")

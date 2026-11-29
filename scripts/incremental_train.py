@@ -227,7 +227,9 @@ class Ctl:
         foreign = [l for l in apps.splitlines() if l.startswith(uuid) and int(l.split(",")[1]) not in mine]
         queue = subprocess.run(["pgrep", "-u", os.environ.get("USER", "guest1"), "-f", "scripts/b200/queue[.]sh"],
                                capture_output=True, text=True).stdout.strip()
-        return (not foreign or self.a.share_gpu) and not queue
+        if self.a.share_gpu:                                    # pi0.5 queue runs at MEM 0.45: room to share
+            return True
+        return not foreign and not queue
 
     def it_per_s(self):
         try:
@@ -361,6 +363,12 @@ class Ctl:
             self.report(f"<!-- {now()} 전환 {cname} -> {name}: 단순 {len(s)} / 복잡 {len(c)} / 실제 로봇 {len(r)} 폴더 -->")
             self.train = None
             self.start_train(s, c, name, final, r)
+        elif rc == 0 and not cfinal:                            # interim plan used up before all data is in:
+            self.log(f"interim plan done ({cname}), continuing until more data arrives")
+            self.snapshot_and_eval(f"{cname}_plan_end")      # keep training (a later folder switches the stage)
+            self.train = None
+            s, c, name, final, r = self.target()
+            self.start_train(s, c, name, final, r)
         elif rc == 0:
             self.log(f"training finished ({cname})")
             self.snapshot_and_eval(f"{cname}_final")
@@ -410,7 +418,7 @@ def main():
     ap.add_argument("--ft-min-simple", type=int, default=None, help="fine-tune: start with this many simple folders "
                     "(default: all --train-folders); more are added as they arrive (stage switch)")
     ap.add_argument("--ft-min-clutter", type=int, default=None, help="fine-tune: same for clutter (default: all)")
-    ap.add_argument("--share-gpu", action="store_true", help="start even if other processes use the GPU")
+    ap.add_argument("--share-gpu", action="store_true", help="start even if other processes (incl. the pi0.5 queue) use the GPU")
     ap.add_argument("--real-frac", type=float, default=0.35)
     ap.add_argument("--init", default=None, help="checkpoint to start from (fine-tune mode)")
     ap.add_argument("--train-args", default="", help="extra train_stage1.py arguments, e.g. '--flow-target surface --lens-noise 1'")
