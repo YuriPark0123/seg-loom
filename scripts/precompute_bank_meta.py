@@ -25,7 +25,7 @@ if __name__ == "__main__":
     ap.add_argument("--spacing", type=float, default=0.003)
     ap.add_argument("--procs", type=int, default=96)
     a = ap.parse_args()
-    from shadow.learn.data import BANK_CACHE
+    from shadow.learn.data import bank_cache_file
     jobs, have = [], 0
     for r in a.roots:
         first = {}
@@ -34,8 +34,7 @@ if __name__ == "__main__":
             first.setdefault(e["robot"], e["episode"])
         for rb, ep in sorted(first.items()):
             bodies = json.load(open(os.path.join(r, "episodes", ep, "meta.json")))["robot_bodies"]
-            bh = hashlib.md5("|".join(bodies).encode()).hexdigest()[:8]
-            cf = os.path.join(BANK_CACHE, os.path.abspath(r).strip("/").replace("/", "__"), f"{rb}_{a.spacing:g}_{bh}.npz")
+            cf = bank_cache_file(r, rb, a.spacing, bodies)
             if os.path.exists(cf):
                 have += 1
             else:

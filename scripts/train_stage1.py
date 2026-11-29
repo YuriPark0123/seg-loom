@@ -311,6 +311,7 @@ def main():
 
     hyp = dict(rot_deg=a.rot_deg, trans_m=a.trans_m, spacing=a.spacing, r_max=a.r_max, use_true=a.hyp_true, corr=a.corr,
                target=a.flow_target, lens_noise=a.lens_noise)
+    assert not (a.gpu_hyp and a.hyp_true), "--gpu-hyp builds the points from the approx URDF: not an oracle with --hyp-true"
     hyp_tr = dict(hyp, mag_range=(a.mag_lo, 1.5), gpu="pose" if a.gpu_hyp else False)
     gbank = GpuBank(a.spacing, a.device) if a.gpu_hyp else None
     srcs = [SegLoomFrames(a.data, robots=train_robots, scale=a.scale, seed=a.seed, hypothesis=hyp_tr)]
@@ -329,13 +330,17 @@ def main():
     print(f"train: {data} | val: {len(val_robots)} robots, {len(ds_va)} frames", flush=True)
 
     net = Stage1Net().to(dev).to(memory_format=torch.channels_last)
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
+    # fused: its step takes found_inf, so a non-finite batch is skipped on the device (no update, no weight decay,
+    # step count kept) without a host sync
+    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4, fused=a.device.startswith("cuda"))
     step = 0
     sched = dict(warmup=a.warmup, peak=a.lr, s0=a.warmup, lr0=a.lr, total=a.steps, lr_min=a.lr_min)
     ck = os.path.join(a.out, "last.pt")
     if a.resume and os.path.exists(ck):
         s = torch.load(ck, map_location=dev, weights_only=False)
         net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"])
+        for g in opt.param_groups:                          # checkpoints made before fused=True carry fused=False
+            g["fused"], g["foreach"] = a.device.startswith("cuda"), None
         step, sched = s["step"], s["sched"]
         if a.steps != sched["total"]:                       # re-plan the remaining steps from here, no lr jump
             cur = lr_at(step, sched)
@@ -355,7 +360,7 @@ def main():
     dl_tr = DataLoader(ds_tr, a.batch, sampler=MixedChunkSampler(srcs, weights, 4, a.seed + step), num_workers=a.workers,
                        collate_fn=collate_dedup, drop_last=True, persistent_workers=True, prefetch_factor=4, pin_memory=True)
     dl_va = DataLoader(ds_va, a.batch, sampler=EpisodeChunkSampler(ds_va, 4, 999), num_workers=max(1, a.workers // 4),
-                       collate_fn=collate)
+                       collate_fn=collate, persistent_workers=True)   # file_system sharing: re-spawned workers leak /dev/shm files
     switch = os.path.join(a.out, "SWITCH")
     t0, tl, n_log, step0 = time.time(), {}, 0, step
     t_wait, t_mark, n_skip, t_win = 0.0, time.time(), 0, time.time()
@@ -379,11 +384,8 @@ def main():
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-        ok = torch.isfinite(gn)                            # bad batch: zero its gradients (no host sync)
-        grads = [p.grad for p in net.parameters() if p.grad is not None]
-        torch._foreach_mul_(grads, ok.float())
-        for gr in grads:
-            gr.nan_to_num_(0.0, 0.0, 0.0)
+        ok = torch.isfinite(gn)                            # bad batch: the fused AdamW skips the whole update
+        opt.grad_scale, opt.found_inf = None, (~ok).float()
         opt.step()
         n_skip = n_skip + (~ok).long()
         step += 1

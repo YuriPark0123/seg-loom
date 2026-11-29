@@ -255,7 +255,7 @@ class SegLoomFrames(Dataset):
                 import cv2; cv2.setNumThreads(1)
             except ImportError:
                 pass
-            self._bank = RobotBank(h.get("spacing", 0.003), "cpu")
+            self._bank = RobotBank(h.get("spacing", 0.003), "cpu", kin_only=h.get("gpu") == "pose" and not h.get("keypoints"))
             wi = torch.utils.data.get_worker_info()
             if not self.det:
                 self._rng = np.random.default_rng([self.seed, wi.id if wi else 0, os.getpid()])
@@ -390,6 +390,28 @@ def collate(batch):
     return out
 
 
+def bank_cache_file(root, robot, spacing, bodies):
+    """RobotBank cache file: keyed by root, robot, spacing, body list AND the approx.urdf content (a split
+    re-made in place gets new files instead of silently reusing points of the old URDF). The hash covers
+    approx.urdf, the meshes it references and render_geoms.npz."""
+    import hashlib
+    bh = hashlib.md5("|".join(bodies).encode()).hexdigest()[:8]
+    import re
+    d = os.path.join(root, "robots", robot)
+    h = hashlib.md5()
+    urdf = open(os.path.join(d, "approx.urdf"), "rb").read()
+    h.update(urdf)
+    for fn in sorted(set(re.findall(rb'filename="([^"]+)"', urdf))):    # the meshes it references
+        f = os.path.join(d, fn.decode())
+        if os.path.exists(f):
+            h.update(fn); h.update(open(f, "rb").read())
+    rg = os.path.join(d, "render_geoms.npz")                           # true-shape points (pts_true)
+    if os.path.exists(rg):
+        h.update(open(rg, "rb").read())
+    uh = h.hexdigest()[:8]
+    return os.path.join(BANK_CACHE, os.path.abspath(root).strip("/").replace("/", "__"), f"{robot}_{spacing:g}_{bh}_u{uh}.npz")
+
+
 def collate_dedup(batch):
     """collate, but the ray maps (one per episode and camera: same for every frame of an episode) are sent once
     per episode: ray (U, C, 3, H, W) + ray_idx (B,) (train_stage1.prepare expands them on the GPU)."""
@@ -471,9 +493,10 @@ BANK_CACHE = os.environ.get("SEGLOOM_BANK_CACHE", os.path.expanduser("~/yuri/seg
 class RobotBank:
     """Per-robot static data on a device: kinematics of approx/true URDF and surface points."""
 
-    def __init__(self, spacing=0.0015, device="cpu"):
+    def __init__(self, spacing=0.0015, device="cpu", kin_only=False):
         self.spacing, self.dev, self.c = spacing, device, {}
         self.write_cache = True
+        self.kin_only = kin_only            # kinematics only, no surface points (workers of hypothesis gpu="pose")
 
     def get(self, root, robot, bodies=None):
         key = (root, robot)
@@ -484,11 +507,14 @@ class RobotBank:
             kt = URDFKinematics.from_file(os.path.join(d, "true.urdf"))
             ka = URDFKinematics.from_file(os.path.join(d, "approx.urdf"))
             bodies = bodies or kt.links
+            if self.kin_only:
+                self.c[key] = dict(kin_true=kt, kin_approx=ka, bodies=bodies,
+                                   body_idx_approx=[ka.links.index(b) for b in bodies],
+                                   body_idx_true=[kt.links.index(b) for b in bodies])
+                return self.c[key]
             default = True
             # surface points are computed once per robot and body list, then read from this cache
-            import hashlib
-            bh = hashlib.md5("|".join(bodies).encode()).hexdigest()[:8]
-            cf = os.path.join(BANK_CACHE, os.path.abspath(root).strip("/").replace("/", "__"), f"{robot}_{self.spacing:g}_{bh}.npz")
+            cf = bank_cache_file(root, robot, self.spacing, bodies)
             if default and os.path.exists(cf):
                 z = np.load(cf)
                 Pa, Na, La, Pg, Ng, Lg = (z[k] for k in ("Pa", "Na", "La", "Pg", "Ng", "Lg"))
@@ -518,9 +544,7 @@ class GpuBank:
     def get(self, root, robot, bodies):
         key = (root, robot)
         if key not in self.c:
-            import hashlib
-            bh = hashlib.md5("|".join(bodies).encode()).hexdigest()[:8]
-            cf = os.path.join(BANK_CACHE, os.path.abspath(root).strip("/").replace("/", "__"), f"{robot}_{self.spacing:g}_{bh}.npz")
+            cf = bank_cache_file(root, robot, self.spacing, bodies)
             if os.path.exists(cf):
                 z = np.load(cf)
                 Pa, Na, La = z["Pa"], z["Na"], z["La"]

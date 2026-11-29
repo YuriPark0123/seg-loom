@@ -70,7 +70,7 @@ def main():
                 gs = gs + (f"{gs[1]}/wrist_{kn_}",)
             # skeleton keypoints: carry the URDF keypoint with the 2D similarity that maps its link's points
             # (rough pixel -> network pixel); the link with the most visible points among those it is rigid on
-            kr, kn, found = [], [], 0
+            kr, kn, found, n_cand = [], [], 0, 0
             ks = torch.nonzero(KT[v, :, 2] > 0)[:, 0]
             for k in ks.tolist():
                 bs = torch.nonzero(KC[v, k])[:, 0]
@@ -79,10 +79,11 @@ def main():
                 cnt = torch.stack([(m & (L[v] == bb)).sum() for bb in bs])
                 bb = int(bs[cnt.argmax()])
                 gt = KT[v, k, :2]
-                kr.append(float((KU[v, k, bb] - gt).norm()))
+                n_cand += 1
                 if cnt.max() < 3:
                     continue
                 found += 1
+                kr.append(float((KU[v, k, bb] - gt).norm()))      # same keypoints as kp_net (fair comparison)
                 ml = m & (L[v] == bb)
                 zs = torch.complex(uvh[v][ml][:, 0], uvh[v][ml][:, 1]); zd = torch.complex(pred[v][ml][:, 0], pred[v][ml][:, 1])
                 ms, md = zs.mean(), zd.mean()
@@ -95,7 +96,7 @@ def main():
                     zp = zk + (md - ms)
                 kn.append(float((torch.stack([zp.real, zp.imag]) - gt).norm()))
             for g in gs:
-                add(g, "kp_rough", kr); add(g, "kp_net", kn); add(g, "kp_found", [found / max(len(kr), 1)] if kr else [])
+                add(g, "kp_rough", kr); add(g, "kp_net", kn); add(g, "kp_found", [found / n_cand] if n_cand else [])
             if m.sum() == 0:
                 continue
             lr, ln = [], []
