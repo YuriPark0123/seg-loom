@@ -341,6 +341,8 @@ def main():
         net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"])
         for g in opt.param_groups:                          # checkpoints made before fused=True carry fused=False
             g["fused"], g["foreach"] = a.device.startswith("cuda"), None
+        for p_, st_ in opt.state.items():                   # non-fused AdamW keeps "step" on the CPU; fused needs it on the device
+            st_["step"] = st_["step"].to(p_.device, torch.float32)
         step, sched = s["step"], s["sched"]
         if a.steps != sched["total"]:                       # re-plan the remaining steps from here, no lr jump
             cur = lr_at(step, sched)
