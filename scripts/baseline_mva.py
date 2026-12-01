@@ -70,7 +70,16 @@ def main():
     ap.add_argument("--sam-thr", type=float, default=0.3)
     ap.add_argument("--limit", type=int, default=None, help="first N frames per split only (smoke test)")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--merge", nargs="+", default=None, help="only combine these .sums files (one per run) into --out")
     a = ap.parse_args()
+    if a.merge:
+        acc = {}
+        for f in a.merge:
+            for k, d in json.load(open(f))["sums"].items():
+                for s_, v in d.items():
+                    acc_add(acc, k.split("|")[0] + "|" + k.split("|")[1], s_, *v)
+        a.data = a.merge
+        return report(acc, a)
     dev = "cuda"
     renders = [m for m in a.methods if m in RENDERS]
     sam = proc = tok = None
@@ -86,7 +95,19 @@ def main():
     for root in a.data:
         ds = SegLoomFrames([root], scale=a.scale, seed=20261126, deterministic=True)
         idx = list(range(0, len(ds), a.stride))[:a.limit]
+        start = 0
+        if a.out and os.path.exists(a.out + ".sums"):           # resume: running sums + position of a killed run
+            st = json.load(open(a.out + ".sums"))
+            if root in st.get("done", []):
+                acc = st["sums"]
+                print(f"{root}: already done (resumed sums)", flush=True)
+                continue
+            if st.get("root") == root:
+                acc, start = st["sums"], st["next"]
+                print(f"{root}: resuming at frame {start}/{len(idx)}", flush=True)
         for n_done, k in enumerate(idx):
+            if n_done < start:
+                continue
             b = ds[k]
             g = "real" if is_real(b["robot"]) else "procgen"
             nb = int(b["n_bodies"])
@@ -103,7 +124,8 @@ def main():
                     Tl[(which, qk)] = R[f"kin_{which}"].fk(q, names)[0, R[f"body_idx_{which}"]].double().numpy()
                 need = [w_ for w_ in {RENDERS[m][0] for m in renders} if (rdir, w_) not in scenes]
                 if need and len(scenes) > 16:                     # free GL contexts of earlier robots, not this one's
-                    scenes = {k_: v_ for k_, v_ in scenes.items() if k_[0] == rdir}
+                    for k_ in [k_ for k_ in scenes if k_[0] != rdir]:
+                        scenes.pop(k_).close()
                 for which in need:
                     scenes[(rdir, which)] = RobotMeshScene(rdir, b["robot_bodies"], which)
             for c, cam in enumerate(CAMS):
@@ -138,8 +160,20 @@ def main():
                         acc_add(acc, f"{name}|{key}", "iou_amodal", *iou_parts(pa, am, valid))
             if (n_done + 1) % 100 == 0:
                 print(f"{root}: {n_done + 1}/{len(idx)} frames, {(time.time() - t0) / 60:.1f} min", flush=True)
+            if a.out and (n_done + 1) % 200 == 0:
+                os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+                json.dump(dict(done=a.data[:a.data.index(root)], root=root, next=n_done + 1, sums=acc),
+                          open(a.out + ".sums.tmp", "w"))
+                os.replace(a.out + ".sums.tmp", a.out + ".sums")
         print(f"{root}: {len(idx)} frames done, {(time.time() - t0) / 60:.1f} min", flush=True)
+        if a.out:                                              # running sums so far (a crash keeps finished splits)
+            os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+            json.dump(dict(done=a.data[:a.data.index(root) + 1], sums=acc), open(a.out + ".sums", "w"))
 
+    report(acc, a)
+
+
+def report(acc, a):
     out = {}
     for k, d in acc.items():
         m, g = k.split("|")

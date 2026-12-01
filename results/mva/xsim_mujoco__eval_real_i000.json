@@ -1,0 +1,150 @@
+{
+ "data": [
+  "data/sapien/mujoco/eval_real_i000"
+ ],
+ "stride": 1,
+ "scale": 0.5,
+ "prompt": "robotic arm",
+ "renders": {
+  "render_oracle": [
+   "true",
+   "q_true",
+   0.0,
+   0.0,
+   0.0
+  ],
+  "render_calib": [
+   "true",
+   "q_enc",
+   0.2,
+   0.003,
+   1.0
+  ],
+  "render_calib_approx": [
+   "approx",
+   "q_enc",
+   0.2,
+   0.003,
+   1.0
+  ],
+  "render_rough": [
+   "approx",
+   "q_enc",
+   3.0,
+   0.03,
+   1.0
+  ]
+ },
+ "methods": {
+  "sam3": {
+   "all": {
+    "iou_visible": 0.553890209683041,
+    "iou_amodal": 0.4726263018027724
+   },
+   "real": {
+    "iou_visible": 0.553890209683041,
+    "iou_amodal": 0.4726263018027724
+   },
+   "real/top": {
+    "iou_visible": 0.6689941488361149,
+    "iou_amodal": 0.6223250505143986
+   },
+   "real/front": {
+    "iou_visible": 0.7295379648054172,
+    "iou_amodal": 0.6226589767955875
+   },
+   "real/wrist": {
+    "iou_visible": 0.2363205237619,
+    "iou_amodal": 0.1889849410372524
+   }
+  },
+  "render_oracle": {
+   "all": {
+    "iou_visible": 0.9860412295818972,
+    "iou_amodal": 0.9905731007998754
+   },
+   "real": {
+    "iou_visible": 0.9860412295818972,
+    "iou_amodal": 0.9905731007998754
+   },
+   "real/top": {
+    "iou_visible": 0.9980725016405335,
+    "iou_amodal": 0.9999974633646439
+   },
+   "real/front": {
+    "iou_visible": 0.9974742272537858,
+    "iou_amodal": 0.9999982947666388
+   },
+   "real/wrist": {
+    "iou_visible": 0.9598832477634338,
+    "iou_amodal": 0.9725927599093058
+   }
+  },
+  "render_calib": {
+   "all": {
+    "iou_visible": 0.8760136371770454,
+    "iou_amodal": 0.8889357603631586
+   },
+   "real": {
+    "iou_visible": 0.8760136371770454,
+    "iou_amodal": 0.8889357603631586
+   },
+   "real/top": {
+    "iou_visible": 0.8762988019352317,
+    "iou_amodal": 0.8809007244630934
+   },
+   "real/front": {
+    "iou_visible": 0.868362329885955,
+    "iou_amodal": 0.8799658393541115
+   },
+   "real/wrist": {
+    "iou_visible": 0.8845568364334017,
+    "iou_amodal": 0.9056576766569786
+   }
+  },
+  "render_calib_approx": {
+   "all": {
+    "iou_visible": 0.6056146379315573,
+    "iou_amodal": 0.6524434461873724
+   },
+   "real": {
+    "iou_visible": 0.6056146379315573,
+    "iou_amodal": 0.6524434461873724
+   },
+   "real/top": {
+    "iou_visible": 0.7010797976647005,
+    "iou_amodal": 0.7179950369435767
+   },
+   "real/front": {
+    "iou_visible": 0.6724873410084754,
+    "iou_amodal": 0.7097236295187525
+   },
+   "real/wrist": {
+    "iou_visible": 0.45226210832001584,
+    "iou_amodal": 0.5471008561969888
+   }
+  },
+  "render_rough": {
+   "all": {
+    "iou_visible": 0.38286992402571757,
+    "iou_amodal": 0.4304137032194229
+   },
+   "real": {
+    "iou_visible": 0.38286992402571757,
+    "iou_amodal": 0.4304137032194229
+   },
+   "real/top": {
+    "iou_visible": 0.3901643616511571,
+    "iou_amodal": 0.40728689823418396
+   },
+   "real/front": {
+    "iou_visible": 0.36700934069851815,
+    "iou_amodal": 0.4096043781860993
+   },
+   "real/wrist": {
+    "iou_visible": 0.39304579108629434,
+    "iou_amodal": 0.47353329811284534
+   }
+  }
+ }
+}

@@ -104,7 +104,7 @@ class RobotMeshScene:
         for b in range(nb):
             gs = "".join(x for bb, x, _ in geoms if bb == b)
             body_xml += f'<body name="b{b}" mocap="true">{gs}</body>'
-        xml = (f'<mujoco><compiler meshdir="."/><visual><global offwidth="64" offheight="64"/></visual>'
+        xml = (f'<mujoco><compiler meshdir="."/><visual><global offwidth="1600" offheight="1600"/></visual>'
                f'<asset>{mesh_xml}</asset><worldbody><camera name="cam" pos="0 0 0"/>{body_xml}</worldbody></mujoco>')
         self.m = mujoco.MjModel.from_xml_string(xml, assets)
         self.d = mujoco.MjData(self.m)
@@ -115,7 +115,7 @@ class RobotMeshScene:
             lut[gi] = int(self.m.body(self.m.geom_bodyid[gi]).name[1:]) + 1
         self.lut = lut
         self.opt = mujoco.MjvOption()
-        self.renderers = {}
+        self.renderers, self.pool = {}, {}
 
     def render(self, T_links, T_base_cam, cam: CameraModel):
         """T_links (nb, 4, 4) body poses in the robot base frame, T_base_cam (4, 4) OpenCV camera pose in the base
@@ -130,9 +130,37 @@ class RobotMeshScene:
         q = np.zeros(4); mujoco.mju_mat2Quat(q, np.ascontiguousarray(Rm).flatten())
         m.cam_pos[self.cam], m.cam_quat[self.cam] = T_base_cam[:3, 3], q
         mujoco.mj_kinematics(m, d); mujoco.mj_camlight(m, d)
+        return self.lut[self._lens(cam).geom_ids(d, self.cam, self.opt)]
+
+    def _lens(self, cam: CameraModel):
+        """ModelRenderer for this lens on a pooled GL renderer: one mujoco.Renderer per source size S for the whole
+        scene (a new GL context per lens -- every frame, with lens noise -- exhausted EGL after ~2 h)."""
         key = (cam.width, cam.height, cam.fx, cam.fy, cam.cx, cam.cy, cam.kind, tuple(np.ravel(cam.dist)))
-        if key not in self.renderers:
-            if len(self.renderers) > 8:
-                self.renderers.clear()
-            self.renderers[key] = ModelRenderer(m, cam)
-        return self.lut[self.renderers[key].geom_ids(d, self.cam, self.opt)]
+        if key in self.renderers:
+            return self.renderers[key]
+        if len(self.renderers) > 64:
+            self.renderers.clear()                     # lens maps only; the GL renderers stay in self.pool
+        real = mujoco.Renderer
+        try:                                           # ModelRenderer.__init__ asks for mujoco.Renderer(model, S, S)
+            import shadow.camera_model as cmod
+            pool = self.pool
+
+            class _Pooled:
+                def __new__(cls, model, w, h):
+                    if (w, h) not in pool:
+                        pool[(w, h)] = real(model, w, h)
+                    return pool[(w, h)]
+            cmod.mujoco.Renderer = _Pooled
+            r = ModelRenderer(self.m, cam)
+        finally:
+            mujoco.Renderer = real
+        self.renderers[key] = r
+        return r
+
+    def close(self):
+        """Free the GL contexts (mujoco 2.3.7 Renderer has no close())."""
+        for rr in self.pool.values():
+            rr._gl_context.make_current()
+            rr._mjr_context.free()
+            rr._gl_context.free()
+        self.pool.clear(); self.renderers.clear()
